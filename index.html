@@ -277,7 +277,7 @@ const get=(col,id)=>id?C[col].get(id):undefined;
 const prof=r=>({id:r.id,name:r.name,email:r.email,role:r.role,status:r.status,created:Date.parse(r.created_at)||0,approved:r.approved_at?Date.parse(r.approved_at):0});
 const fromRow=(col,r)=>col==='users'?prof(r):{...(r.data||{}),id:r.id};
 function humanErr(e){const m=(e&&(e.message||e.error_description||e.msg))||String(e||'');
- if(/row-level security|permission denied|violates/i.test(m))return'Недостаточно прав';if(/Invalid login credentials/i.test(m))return'Неверный email или пароль';
+ if(/permission denied for/i.test(m))return'Нет доступа к таблицам — выполните в Supabase блок GRANT из supabase-schema.sql';if(/row-level security|violates/i.test(m))return'Недостаточно прав';if(/Invalid login credentials/i.test(m))return'Неверный email или пароль';
  if(/Email not confirmed/i.test(m))return'Подтвердите email по ссылке из письма';if(/already registered|already been registered/i.test(m))return'Этот email уже зарегистрирован';
  if(/Password should/i.test(m))return'Слишком простой пароль — минимум 6 символов';if(/rate limit|too many/i.test(m))return'Слишком много попыток — подождите минуту';
  if(/maximum allowed size|too large|Payload/i.test(m))return'Файл слишком большой (максимум 50 МБ)';if(/Failed to fetch|NetworkError/i.test(m))return'Нет связи с сервером';return m}
@@ -1053,9 +1053,10 @@ async function onSession(){
  S.ready=false;COLS.forEach(c=>C[c]=new Map());ME=null;
  if(!ME_ID){if(CH){sb.removeChannel(CH);CH=null}S.ready=true;CUR=null;renderAuth();return}
  $('#root').innerHTML='<div class="boot">Загружаю студию…</div>';
- try{await loadAll()}catch(e){try{await loadCol('users')}catch(x){}toast('Не удалось загрузить данные: '+humanErr(e),'err')}
+ let loadErr=null;try{await loadAll()}catch(e){loadErr=e;try{await loadCol('users')}catch(x){}}
  subscribe();S.ready=true;
- if(!me()){const n='Этот аккаунт удалён из студии. Обратитесь к владельцу.';await logout();renderAuth(n);return}
+ if(!me()){const n=loadErr?'Не удалось загрузить данные: '+humanErr(loadErr):'Этот аккаунт удалён из студии. Обратитесь к владельцу.';await logout();renderAuth(n);return}
+ if(loadErr)toast('Часть данных не загрузилась: '+humanErr(loadErr),'err');
  all('brands').forEach(b=>(b.fonts||[]).forEach(f=>ensureFont(f.family)));
  route();
 }
