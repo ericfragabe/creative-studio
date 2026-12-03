@@ -5,6 +5,6 @@
 //           доступ к данным всё равно ограничивают правила базы.
 // НИКОГДА не вставляйте сюда service_role / secret ключ.
 window.CS_CONFIG = {
-  url: '',
-  anonKey: ''
+  url: 'https://pjaowtcaarevdvgkwmhl.supabase.co',
+  anonKey: 'sb_publishable_tlvFtbOOvXmAsTukeVZPfA_Tx8ab5hj'
 };
