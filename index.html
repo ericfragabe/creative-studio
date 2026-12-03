@@ -280,7 +280,7 @@ const fromRow=(col,r)=>col==='users'?prof(r):{...(r.data||{}),id:r.id};
 function humanErr(e){const m=(e&&(e.message||e.error_description||e.msg))||String(e||'');
  if(/permission denied for/i.test(m))return'Нет доступа к таблицам — выполните в Supabase блок GRANT из supabase-schema.sql';if(/row-level security|violates/i.test(m))return'Недостаточно прав';if(/Invalid login credentials/i.test(m))return'Неверный email или пароль';
  if(/Email not confirmed/i.test(m))return'Подтвердите email по ссылке из письма';if(/already registered|already been registered/i.test(m))return'Этот email уже зарегистрирован';
- if(/Password should/i.test(m))return'Слишком простой пароль — минимум 6 символов';if(/rate limit|too many/i.test(m))return'Слишком много попыток — подождите минуту';
+ if(/Password should/i.test(m))return'Слишком простой пароль — минимум 6 символов';if(/email rate limit/i.test(m))return'Supabase исчерпал лимит писем (около 2 в час на бесплатной почте). Владельцу: отключите подтверждение email или подключите свою почту (SMTP)';if(/rate limit|too many/i.test(m))return'Слишком много попыток — подождите минуту';
  if(/maximum allowed size|too large|Payload/i.test(m))return'Файл слишком большой (максимум 50 МБ)';if(/Failed to fetch|NetworkError/i.test(m))return'Нет связи с сервером';return m}
 async function loadCol(col){const{data,error}=await sb.from(TABLE[col]).select('*');if(error)throw error;C[col]=new Map((data||[]).map(r=>[r.id,fromRow(col,r)]))}
 async function loadAll(){await Promise.all(COLS.map(loadCol))}
