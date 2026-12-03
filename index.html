@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Конструктор креативов</title>
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -213,7 +215,8 @@ const clone=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v));
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const fmtDate=t=>t?new Date(t).toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric'}):'—';
 const LS={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}},del(k){try{localStorage.removeItem(k)}catch(e){}}};
-const safeSrc=s=>typeof s==='string'&&(s.startsWith('/_blob/')||s.startsWith('data:image/')||s.startsWith('data:video/')||s.startsWith('data:application/pdf'))?s:'';
+const CFG=window.CS_CONFIG||{};const STORE=(CFG.url||'').replace(/\/+$/,'')+'/storage/v1/object/public/';
+const safeSrc=s=>typeof s==='string'&&((STORE.length>30&&s.startsWith(STORE))||s.startsWith('data:image/')||s.startsWith('data:video/')||s.startsWith('data:application/pdf'))?s:'';
 const slug=s=>String(s||'creative').trim().replace(/[^\p{L}\p{N}_-]+/gu,'_').replace(/^_+|_+$/g,'').slice(0,60)||'creative';
 const readURL=f=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f)});
 
@@ -263,50 +266,65 @@ const TPLS=[
   {key:'cta',kind:'box',label:'Кнопка',text:'cta',r:{v:[.25,.84,.5,.065],s:[.32,.84,.36,.09],h:[.04,.7,.2,.14],wide:[.8,.22,.18,.56],tall:[.12,.8,.76,.08]}}]}
 ];
 
-/* ---------- хранилище: общая база (db + assets) или локально (IndexedDB) ---------- */
+/* ---------- хранилище: Supabase ---------- */
 const COLS=['users','cats','els','creatives','videos','brands','tpls'];
+const TABLE={users:'profiles',cats:'cats',els:'els',creatives:'creatives',videos:'videos',brands:'brands',tpls:'tpls'};
 const C={};COLS.forEach(c=>C[c]=new Map());
-const S={mode:'local',db:null,assets:null,dl:null,ready:false,warn:''};
+const S={ready:false};
+let sb=null,CH=null;
 const all=col=>[...C[col].values()];
 const get=(col,id)=>id?C[col].get(id):undefined;
-const IDB={db:null,
- open(){return new Promise(res=>{try{const r=indexedDB.open('creative-studio',1);r.onupgradeneeded=()=>r.result.createObjectStore('rows',{keyPath:'k'});r.onsuccess=()=>{this.db=r.result;res(true)};r.onerror=()=>res(false)}catch(e){res(false)}})},
- loadAll(){return new Promise(res=>{if(!this.db)return res([]);try{const q=this.db.transaction('rows').objectStore('rows').getAll();q.onsuccess=()=>res(q.result||[]);q.onerror=()=>res([])}catch(e){res([])}})},
- put(col,o){try{this.db&&this.db.transaction('rows','readwrite').objectStore('rows').put({k:col+'/'+o.id,col,data:o})}catch(e){}},
- del(col,id){try{this.db&&this.db.transaction('rows','readwrite').objectStore('rows').delete(col+'/'+id)}catch(e){}}
-};
+const prof=r=>({id:r.id,name:r.name,email:r.email,role:r.role,status:r.status,created:Date.parse(r.created_at)||0,approved:r.approved_at?Date.parse(r.approved_at):0});
+const fromRow=(col,r)=>col==='users'?prof(r):{...(r.data||{}),id:r.id};
+function humanErr(e){const m=(e&&(e.message||e.error_description||e.msg))||String(e||'');
+ if(/row-level security|permission denied|violates/i.test(m))return'Недостаточно прав';if(/Invalid login credentials/i.test(m))return'Неверный email или пароль';
+ if(/Email not confirmed/i.test(m))return'Подтвердите email по ссылке из письма';if(/already registered|already been registered/i.test(m))return'Этот email уже зарегистрирован';
+ if(/Password should/i.test(m))return'Слишком простой пароль — минимум 6 символов';if(/rate limit|too many/i.test(m))return'Слишком много попыток — подождите минуту';
+ if(/maximum allowed size|too large|Payload/i.test(m))return'Файл слишком большой (максимум 50 МБ)';if(/Failed to fetch|NetworkError/i.test(m))return'Нет связи с сервером';return m}
+async function loadCol(col){const{data,error}=await sb.from(TABLE[col]).select('*');if(error)throw error;C[col]=new Map((data||[]).map(r=>[r.id,fromRow(col,r)]))}
+async function loadAll(){await Promise.all(COLS.map(loadCol))}
+function subscribe(){
+ if(CH)return;
+ CH=sb.channel('cs-live').on('postgres_changes',{event:'*',schema:'public'},p=>{
+  const col=COLS.find(k=>TABLE[k]===p.table);if(!col)return;
+  if(p.eventType==='DELETE'){if(p.old&&p.old.id)C[col].delete(p.old.id)}else if(p.new&&p.new.id)C[col].set(p.new.id,fromRow(col,p.new));
+  schedule()}).subscribe();
+}
 async function put(col,obj){
- obj=clone(obj);C[col].set(obj.id,obj);schedule();
- if(S.mode==='remote'){try{await S.db.collection(col).doc(obj.id).set(obj)}catch(e){toast(e&&e.code==='quota_exceeded'?'База переполнена: удалите лишнее':'Не удалось сохранить ('+(e&&e.code||'ошибка')+')','err');throw e}}
- else IDB.put(col,obj);
+ obj=clone(obj);const prev=C[col].get(obj.id);C[col].set(obj.id,obj);schedule();
+ const r=col==='users'
+  ?await sb.from('profiles').update({name:obj.name,role:obj.role,status:obj.status,...(obj.approved?{approved_at:new Date(obj.approved).toISOString(),approved_by:obj.approvedBy||null}:{})}).eq('id',obj.id).select('id')
+  :await sb.from(TABLE[col]).upsert({id:obj.id,data:obj}).select('id');
+ if(r.error||!r.data||!r.data.length){if(prev)C[col].set(obj.id,prev);else C[col].delete(obj.id);schedule();const msg=r.error?humanErr(r.error):'Недостаточно прав';toast('Не сохранено: '+msg,'err');throw new Error(msg)}
 }
 async function del(col,id){
- C[col].delete(id);schedule();
- if(S.mode==='remote'){try{await S.db.collection(col).doc(id).delete()}catch(e){toast('Не удалось удалить','err')}}else IDB.del(col,id);
+ const prev=C[col].get(id);C[col].delete(id);schedule();
+ const r=await sb.from(TABLE[col]).delete().eq('id',id).select('id');
+ if(r.error||!r.data||!r.data.length){if(prev)C[col].set(id,prev);schedule();toast('Не удалено: '+(r.error?humanErr(r.error):'недостаточно прав'),'err')}
 }
-const MIME={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',svg:'image/svg+xml',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',pdf:'application/pdf'};
+const MIME={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',svg:'image/svg+xml',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',pdf:'application/pdf',ttf:'font/ttf',otf:'font/otf',woff:'font/woff',woff2:'font/woff2'};
+const MAXF=50*1024*1024;
 async function upload(file){
- const ext=(file.name.split('.').pop()||'').toLowerCase();const type=MIME[ext]||file.type;
- if(S.mode==='remote'){
-  if(!S.assets)throw new Error('В этом просмотре нет права загружать файлы');
-  if(type==='video/quicktime')throw new Error('MOV хранилище прототипа не принимает — загрузите MP4 или WebM');
-  const r=await S.assets.upload(file,{type});return{src:'/_blob/'+r.id,assetId:r.id,size:r.sizeBytes,type};
- }
- return{src:await readURL(file),size:file.size,type};
+ const ext=(file.name.split('.').pop()||'').toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,6)||'bin';const type=MIME[ext]||file.type||'application/octet-stream';
+ if(file.size>MAXF)throw new Error('файл больше 50 МБ');
+ const path=`${new Date().toISOString().slice(0,7)}/${uid()}.${ext}`;
+ const{error}=await sb.storage.from('assets').upload(path,file,{contentType:type,cacheControl:'31536000',upsert:false});
+ if(error)throw new Error(humanErr(error));
+ return{src:sb.storage.from('assets').getPublicUrl(path).data.publicUrl,assetId:path,size:file.size,type};
 }
-function dropAsset(id){if(id&&S.assets)S.assets.delete(id).catch(()=>{})}
+function dropAsset(path){if(path&&sb)sb.storage.from('assets').remove([path]).catch(()=>{})}
 
 /* ---------- сессия и права ---------- */
-let ME=null;
+let ME=null,ME_ID=null;
 const isActive=u=>!u.status||u.status==='active';
 const pendingUsers=()=>all('users').filter(u=>u.status==='pending').sort((a,b)=>(a.created||0)-(b.created||0));
-const me=()=>{const id=LS.get('cs_session');const u=get('users',id);return u||null};
+const me=()=>ME_ID?get('users',ME_ID)||null:null;
 const can={edit:()=>RANK[ME&&ME.role]>=2,admin:()=>RANK[ME&&ME.role]>=3,owner:()=>ME&&ME.role==='owner'};
-async function hashPw(pw,salt){const d=new TextEncoder().encode(salt+':'+pw);try{const b=await crypto.subtle.digest('SHA-256',d);return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){let h=7;for(const c of salt+pw)h=(h*31+c.charCodeAt(0))|0;return'x'+h}}
 async function seed(){
  if(!all('cats').length)for(const [i,[id,name]] of DEFAULT_CATS.entries())await put('cats',{id,name,order:i});
  if(!all('brands').length)await put('brands',{...clone(BRAND_V1),created:Date.now()});
 }
+async function logout(){try{await sb.auth.signOut()}catch(e){}}
 
 /* ---------- toast & modal ---------- */
 function toast(msg,kind){const t=document.createElement('div');t.className='toast '+(kind||'');t.textContent=msg;$('#toasts').append(t);setTimeout(()=>t.remove(),3600)}
@@ -327,7 +345,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&MODAL){closeModal()
 
 /* ---------- рисование ---------- */
 const IMG=new Map();
-function img(src){src=safeSrc(src);if(!src)return null;let e=IMG.get(src);if(!e){e=new Image();e.decoding='async';e.onload=()=>{if(CUR==='constructor')edDraw()};e.src=src;IMG.set(src,e)}return e.complete&&e.naturalWidth?e:null}
+function img(src){src=safeSrc(src);if(!src)return null;let e=IMG.get(src);if(!e){e=new Image();e.decoding='async';if(/^https?:/.test(src))e.crossOrigin='anonymous';e.onload=()=>{if(CUR==='constructor')edDraw()};e.src=src;IMG.set(src,e)}return e.complete&&e.naturalWidth?e:null}
 function loadImgs(scene){return Promise.all(scene.layers.filter(l=>l.src&&safeSrc(l.src)).map(l=>new Promise(r=>{img(l.src);const e=IMG.get(safeSrc(l.src));if(!e||e.complete)return r();e.addEventListener('load',r,{once:true});e.addEventListener('error',r,{once:true})})))}
 const FONTS=new Set(['Inter']);
 function ensureFont(f){if(!f||FONTS.has(f))return;FONTS.add(f);if(!/^[\w\s-]{2,40}$/.test(f))return;const l=document.createElement('link');l.rel='stylesheet';l.href='https://fonts.googleapis.com/css2?family='+encodeURIComponent(f).replace(/%20/g,'+')+':wght@400;500;600;700&display=swap';document.head.append(l)}
@@ -387,8 +405,7 @@ function gradThumb(g){const key=g.c1+g.c2+g.style;if(GT.has(key))return GT.get(k
 async function renderFull(scene,lang,bg){await fontsReady(scene);await loadImgs(scene);const c=document.createElement('canvas');c.width=scene.w;c.height=scene.h;const x=c.getContext('2d');if(bg){x.fillStyle=bg;x.fillRect(0,0,c.width,c.height)}drawScene(x,scene,lang,{});return c}
 const toBlob=(c,t,q)=>new Promise(r=>c.toBlob(r,t,q));
 async function saveFile(name,blob){
- if(S.dl){try{await S.dl.save({filename:name,data:blob});toast('Файл «'+name+'» передан на скачивание');return}catch(e){const c=e&&e.code;if(c==='declined'){toast('Скачивание отменено');return}if(!['unavailable','not_granted','capability_disabled','capability_removed'].includes(c)){toast('Не удалось скачать: '+(c||e),'err');return}}}
- const u=URL.createObjectURL(blob);const a=document.createElement('a');a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),8000);
+ const u=URL.createObjectURL(blob);const a=document.createElement('a');a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);toast('Скачивание: '+name);
 }
 async function toDataURL(src){src=safeSrc(src);if(!src)return'';if(src.startsWith('data:'))return src;try{const b=await(await fetch(src)).blob();return await readURL(b)}catch(e){return''}}
 async function buildSVG(scene,lang){
@@ -448,7 +465,7 @@ function refresh(){
  const prev=ME;ME=me();
  if(!ME){if(!$('#auth')){CUR=null;renderAuth()}return}
  if(!isActive(ME)){const pe=$('#pending');if(!pe||pe.dataset.s!==ME.status){CUR=null;renderPending()}return}
- if($('#pending')){route();return}
+ if($('#pending')){$('#root').innerHTML='<div class="boot">Доступ одобрен — загружаю студию…</div>';loadAll().catch(()=>{}).then(()=>{ME=me();route()});return}
  if(!$('#shell')||!prev||prev.role!==ME.role){$('#shell')&&$('#shell').remove();route();return}
  sideMe();if(MODAL){DIRTY=true;return}
  if(CUR==='constructor'){edRefresh();return}
@@ -458,37 +475,48 @@ function refresh(){
 document.addEventListener('focusout',()=>{if(DIRTY&&!MODAL){DIRTY=false;setTimeout(schedule,50)}});
 
 function renderShell(){
- $('#root').innerHTML=`<div class="shell" id="shell"><aside class="side"><div class="logo"><i></i><b>Креатив-студия</b></div><nav class="nav">${Object.entries(VIEWS).filter(([k,v])=>!v.admin||can.admin()).map(([k,v])=>`<a href="#${k}" data-v="${k}">${svgI(k)}<span>${v.t}</span>${k==='team'?'<em class="bdg" id="bdg" hidden></em>':''}</a>`).join('')}</nav><div class="me" id="me"></div><div class="modeb"><i class="${S.mode==='remote'?'':'lo'}"></i><span>${S.mode==='remote'?'Общая база команды':'Локально: только этот браузер'}</span></div></aside><main class="view" id="view"></main></div>`;
+ $('#root').innerHTML=`<div class="shell" id="shell"><aside class="side"><div class="logo"><i></i><b>Креатив-студия</b></div><nav class="nav">${Object.entries(VIEWS).filter(([k,v])=>!v.admin||can.admin()).map(([k,v])=>`<a href="#${k}" data-v="${k}">${svgI(k)}<span>${v.t}</span>${k==='team'?'<em class="bdg" id="bdg" hidden></em>':''}</a>`).join('')}</nav><div class="me" id="me"></div><div class="modeb"><i></i><span>Общая база · Supabase</span></div></aside><main class="view" id="view"></main></div>`;
  sideMe();
 }
-function sideMe(){const bd=$('#bdg');if(bd){const n=pendingUsers().length;bd.hidden=!n;bd.textContent=n;bd.title='Заявок на регистрацию: '+n}const m=$('#me');if(!m||!ME)return;m.innerHTML=`<div class="av">${esc((ME.name||'?').trim()[0]||'?').toUpperCase()}</div><div><b>${esc(ME.name)}</b><small>${ROLES[ME.role]}</small></div><button class="btn ic gh" id="logout" title="Выйти" aria-label="Выйти">${svgI('out')}</button>`;$('#logout').onclick=()=>{LS.del('cs_session');ME=null;$('#shell').remove();location.hash='';renderAuth()}}
+function sideMe(){const bd=$('#bdg');if(bd){const n=pendingUsers().length;bd.hidden=!n;bd.textContent=n;bd.title='Заявок на регистрацию: '+n}const m=$('#me');if(!m||!ME)return;m.innerHTML=`<div class="av">${esc((ME.name||'?').trim()[0]||'?').toUpperCase()}</div><div><b>${esc(ME.name)}</b><small>${ROLES[ME.role]}</small></div><button class="btn ic gh" id="logout" title="Выйти" aria-label="Выйти">${svgI('out')}</button>`;$('#logout').onclick=()=>{location.hash='';logout()}}
 
 /* ---------- вход и регистрация ---------- */
-function renderAuth(){
- const first=!all('users').length;
+function renderAuth(notice){
  $('#root').innerHTML=`<div class="auth" id="auth"><div class="art"><canvas id="artc"></canvas><div class="cap"><b>Конструктор креативов</b><p>Фоны, персонажи, плашки промокодов, логотипы и игры из одной библиотеки — креатив в нужном формате и на нужном языке за пару минут.</p></div></div>
- <div class="authf"><form id="af" novalidate><h1>${first?'Создайте аккаунт владельца':'Вход в студию'}</h1><p class="mu" style="margin:6px 0 0">${first?'Вы первый: аккаунт получит роль «Владелец» — полный доступ, его нельзя снять.':'После регистрации доступ откроется, когда владелец подтвердит заявку.'}</p>
- <div class="seg"><button type="button" data-t="in" class="${first?'':'on'}">Вход</button><button type="button" data-t="up" class="${first?'on':''}">Регистрация</button></div>
+ <div class="authf"><form id="af" novalidate><h1>Вход в студию</h1><p class="mu" style="margin:6px 0 0">Новые участники получают доступ после одобрения владельца.</p>
+ <div class="seg"><button type="button" data-t="in" class="on">Вход</button><button type="button" data-t="up">Регистрация</button></div>
  <label class="field up"><span>Имя</span><input id="aName" autocomplete="name" maxlength="40"></label>
  <label class="field"><span>Email</span><input id="aMail" type="email" autocomplete="email" maxlength="80"></label>
  <label class="field"><span>Пароль</span><input id="aPw" type="password" autocomplete="current-password" minlength="6"></label>
  <label class="field up"><span>Пароль ещё раз</span><input id="aPw2" type="password" autocomplete="new-password"></label>
- <div class="err" id="aErr"></div><button class="btn pri" style="width:100%">${first?'Зарегистрироваться':'Войти'}</button>
- <div class="note">Прототип: не используйте рабочие пароли. В полной версии вход и хранение паролей перейдут на Supabase Auth.${S.mode==='local'?'<br>Сейчас данные хранятся только в этом браузере.':''}</div></form></div></div>`;
- let tab=first?'up':'in';
- const setTab=t=>{tab=t;$$('#af .seg button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));$$('#af .up').forEach(e=>e.style.display=t==='up'?'':'none');$('#af .btn.pri').textContent=t==='up'?'Зарегистрироваться':'Войти';$('#aErr').textContent=''};
- setTab(tab);$$('#af .seg button').forEach(b=>b.onclick=()=>setTab(b.dataset.t));
- $('#af').onsubmit=async e=>{e.preventDefault();const er=$('#aErr');const mail=$('#aMail').value.trim().toLowerCase(),pw=$('#aPw').value;
+ <div class="err" id="aErr"></div><button class="btn pri" id="aGo" style="width:100%">Войти</button>
+ <button type="button" class="btn gh" id="aForgot" style="width:100%;margin-top:8px">Забыли пароль?</button>
+ <div class="note" id="aNote"${notice?'':' hidden'}>${esc(notice||'')}</div></form></div></div>`;
+ let tab='in';
+ const note=t=>{const n=$('#aNote');n.hidden=false;n.textContent=t};
+ const setTab=t=>{tab=t;$$('#af .seg button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));$$('#af .up').forEach(e=>e.style.display=t==='up'?'':'none');$('#aGo').textContent=t==='up'?'Зарегистрироваться':'Войти';$('#aForgot').style.display=t==='up'?'none':'';$('#aPw').autocomplete=t==='up'?'new-password':'current-password';$('#aErr').textContent=''};
+ setTab('in');$$('#af .seg button').forEach(b=>b.onclick=()=>setTab(b.dataset.t));
+ $('#aForgot').onclick=async()=>{const mail=$('#aMail').value.trim().toLowerCase();if(!/^\S+@\S+\.\S+$/.test(mail)){$('#aErr').textContent='Впишите email, на который придёт ссылка';return}
+  const{error}=await sb.auth.resetPasswordForEmail(mail,{redirectTo:location.origin+location.pathname});if(error){$('#aErr').textContent=humanErr(error);return}note('Ссылка для смены пароля отправлена на '+mail+'. Откройте её — сайт попросит новый пароль.')};
+ $('#af').onsubmit=async e=>{e.preventDefault();const er=$('#aErr'),go=$('#aGo');er.textContent='';const mail=$('#aMail').value.trim().toLowerCase(),pw=$('#aPw').value;
   if(!/^\S+@\S+\.\S+$/.test(mail))return er.textContent='Проверьте email';if(pw.length<6)return er.textContent='Пароль — минимум 6 символов';
-  const ex=all('users').find(u=>u.email===mail);
-  if(tab==='in'){if(!ex)return er.textContent='Такого пользователя нет — зарегистрируйтесь';if(await hashPw(pw,ex.salt)!==ex.pw)return er.textContent='Неверный пароль';LS.set('cs_session',ex.id);route();return}
-  const name=$('#aName').value.trim();if(!name)return er.textContent='Укажите имя';if(pw!==$('#aPw2').value)return er.textContent='Пароли не совпадают';if(ex)return er.textContent='Этот email уже зарегистрирован';
-  const salt=uid(),isFirst=!all('users').length;const u={id:uid(),name,email:mail,salt,pw:await hashPw(pw,salt),role:isFirst?'owner':'user',status:isFirst?'active':'pending',created:Date.now()};
-  try{await put('users',u);if(isFirst)await seed()}catch(x){return er.textContent='Не удалось сохранить, попробуйте ещё раз'}
-  LS.set('cs_session',u.id);if(isFirst)toast('Аккаунт владельца создан');route()};
+  go.disabled=true;
+  try{
+   if(tab==='in'){const{error}=await sb.auth.signInWithPassword({email:mail,password:pw});if(error)er.textContent=humanErr(error);return}
+   const name=$('#aName').value.trim();if(!name)return er.textContent='Укажите имя';if(pw!==$('#aPw2').value)return er.textContent='Пароли не совпадают';
+   const{data,error}=await sb.auth.signUp({email:mail,password:pw,options:{data:{name},emailRedirectTo:location.origin+location.pathname}});
+   if(error)return er.textContent=humanErr(error);
+   if(data&&data.user&&Array.isArray(data.user.identities)&&!data.user.identities.length)return er.textContent='Этот email уже зарегистрирован';
+   if(!data.session){setTab('in');note('Мы отправили письмо на '+mail+'. Подтвердите адрес по ссылке из письма, затем войдите.')}
+  }finally{go.disabled=false}};
  const cv=$('#artc'),x=cv.getContext('2d'),grads=BRAND_V1.gradients;let t0=performance.now();
  const red=matchMedia('(prefers-reduced-motion: reduce)').matches;
  const frame=()=>{if(!$('#artc'))return;const r=cv.getBoundingClientRect();if(cv.width!==Math.round(r.width)||cv.height!==Math.round(r.height)){cv.width=Math.round(r.width)||600;cv.height=Math.round(r.height)||600}const t=(performance.now()-t0)/1000;const g=grads[Math.floor(t/5)%grads.length];drawScene(x,{w:cv.width,h:cv.height,layers:[{kind:'grad',x:0,y:0,w:cv.width,h:cv.height,...g}]},'ru',{anim:true,t});if(!red)requestAnimationFrame(frame)};frame();
+}
+function recoveryModal(){
+ const b=modal('Новый пароль',`<form id="rf"><label class="field"><span>Новый пароль</span><input id="rp" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span>Ещё раз</span><input id="rp2" type="password" autocomplete="new-password" required></label><div class="err" id="re"></div><div class="mact"><button class="btn pri">Сохранить пароль</button></div></form>`);
+ b.querySelector('#rf').onsubmit=async e=>{e.preventDefault();const p1=b.querySelector('#rp').value,er=b.querySelector('#re');if(p1.length<6)return er.textContent='Минимум 6 символов';if(p1!==b.querySelector('#rp2').value)return er.textContent='Пароли не совпадают';
+  const{error}=await sb.auth.updateUser({password:p1});if(error)return er.textContent=humanErr(error);closeModal();toast('Пароль изменён')};
 }
 
 function renderPending(){
@@ -497,7 +525,7 @@ function renderPending(){
  <div class="authf"><div style="width:min(400px,100%)"><h1>${rej?'Регистрация отклонена':'Ожидайте подтверждения регистрации'}</h1>
  <p class="mu" style="margin:10px 0 18px">${rej?'Владелец студии не подтвердил доступ для этого аккаунта. Если это ошибка — свяжитесь с ним напрямую.':`Заявка от ${esc(ME.name)} (${esc(ME.email)}) отправлена владельцу студии. Как только он её одобрит, эта страница сама откроет конструктор — обновлять ничего не нужно.`}</p>
  ${rej?'':'<div class="note" style="margin:0 0 16px">Статус: <b>на рассмотрении</b></div>'}<button class="btn" id="pOut">Выйти из аккаунта</button></div></div></div>`;
- $('#pOut').onclick=()=>{LS.del('cs_session');ME=null;renderAuth()};
+ $('#pOut').onclick=()=>logout();
  const cv=$('#artc'),x=cv.getContext('2d'),g=BRAND_V1.gradients[rej?3:1];const r=cv.getBoundingClientRect();cv.width=Math.round(r.width)||600;cv.height=Math.round(r.height)||600;
  drawScene(x,{w:cv.width,h:cv.height,layers:[{kind:'grad',x:0,y:0,w:cv.width,h:cv.height,...g}]},'ru');
 }
@@ -811,7 +839,7 @@ function uploadModal(){
  b.querySelector('#uf').onsubmit=async e=>{e.preventDefault();const files=[...b.querySelector('#uFiles').files];if(!files.length)return;const go=b.querySelector('#uGo'),st=b.querySelector('#uSt');go.disabled=true;
   const cat=b.querySelector('#uCat').value,lang=b.querySelector('#uLang').value,brand=b.querySelector('#uBrand').value,tags=b.querySelector('#uTags').value.split(',').map(s=>s.trim()).filter(Boolean);let ok=0;
   for(const [i,f] of files.entries()){st.textContent=`Загружаю ${i+1} из ${files.length}: ${f.name}`;
-   try{if(f.size>20*1024*1024)throw new Error('файл больше 20 МБ');const dim=await new Promise(r=>{const u=URL.createObjectURL(f),im=new Image();im.onload=()=>{r({w:im.naturalWidth,h:im.naturalHeight});URL.revokeObjectURL(u)};im.onerror=()=>r({});im.src=u});
+   try{const dim=await new Promise(r=>{const u=URL.createObjectURL(f),im=new Image();im.onload=()=>{r({w:im.naturalWidth,h:im.naturalHeight});URL.revokeObjectURL(u)};im.onerror=()=>r({});im.src=u});
     const up=await upload(f);await put('els',{id:uid(),name:f.name.replace(/\.[^.]+$/,''),cat,lang,brand,tags,src:up.src,assetId:up.assetId||'',type:up.type,size:up.size,w:dim.w||0,h:dim.h||0,author:ME.id,authorName:ME.name,created:Date.now()});ok++}
    catch(x){toast(`${f.name}: ${x.message||x.code||'ошибка загрузки'}`,'err')}}
   closeModal();if(ok)toast(`Загружено элементов: ${ok}`)};
@@ -861,7 +889,7 @@ function kitModal(){
    const guess=guessCat(g.name),def=g.img?(guess||(can.admin()?'__new':(get('cats','misc')?'misc':'__skip'))):g.vid?'__video':g.doc?'__brand':'__skip';
    const opts=`${g.img?cats.map(c=>`<option value="${esc(c.id)}" ${def===c.id?'selected':''}>${esc(c.name)}</option>`).join('')+(can.admin()?`<option value="__new" ${def==='__new'?'selected':''}>Новая категория «${esc(g.name)}»</option>`:''):''}${g.vid?`<option value="__video" ${def==='__video'?'selected':''}>Видеотека</option>`:''}${g.doc?`<option value="__brand" ${def==='__brand'?'selected':''}>Файлы брендбука</option>`:''}<option value="__skip" ${def==='__skip'?'selected':''}>Пропустить</option>`;
    return`<tr><td><b>${esc(g.name)}</b>${guess?' <span class="chip ok">узнал</span>':''}</td><td><small>${[g.img&&pl(g.img,'картинка','картинки','картинок'),g.vid&&g.vid+' видео',g.doc&&pl(g.doc,'документ','документа','документов'),g.skip&&g.skip+' — формат не поддерживается'].filter(Boolean).join(', ')}</small></td><td><select data-g="${i}">${opts}</select></td></tr>`}).join('')}</tbody></table>
-   <p class="mu" style="margin:10px 0 0">PDF и шрифты из любой папки, если она не пропущена, прикрепятся к выбранной версии брендбука. Файлы больше 20 МБ будут пропущены.</p>`;
+   <p class="mu" style="margin:10px 0 0">PDF и шрифты из любой папки, если она не пропущена, прикрепятся к выбранной версии брендбука. Файлы больше 50 МБ будут пропущены.</p>`;
   go.disabled=false};
  b.querySelector('#kf').onsubmit=async e=>{e.preventDefault();if(!K.zip)return;go.disabled=true;
   const kitName=b.querySelector('#kName').value.trim()||K.file.name.replace(/\.zip$/i,''),brandId=b.querySelector('#kBrand').value,defLang=b.querySelector('#kLang').value;
@@ -872,7 +900,7 @@ function kitModal(){
   const bar=b.querySelector('#kBar'),st=b.querySelector('#kSt');const newCat={};let ok=0,fail=0;const brandFiles=[];const kitId=uid();
   for(const[i,{g,f,d}]of jobs.entries()){
    st.textContent=`${i+1} из ${jobs.length}: ${g.name}/${f.sub.concat(f.file).join('/')}`;bar.style.width=(i/jobs.length*100)+'%';
-   try{const blob=await f.z.async('blob');if(blob.size>20*1024*1024)throw new Error('больше 20 МБ');const file=new File([blob],f.file,{type:MIME[f.ext]||''});
+   try{const blob=await f.z.async('blob');if(blob.size>MAXF)throw new Error('больше 50 МБ');const file=new File([blob],f.file,{type:MIME[f.ext]||''});
     const lang=f.sub.map(x=>LSEG[x.toLowerCase()]).find(Boolean)||defLang;const tags=f.sub.filter(x=>!LSEG[x.toLowerCase()]);
     if(f.kind==='doc'){const up=await upload(file);brandFiles.push({name:f.file,src:up.src,assetId:up.assetId||'',size:up.size});ok++;continue}
     if(f.kind==='vid'){if(d!=='__video')continue;const meta=await probeVideo(file);const up=await upload(file);await put('videos',{id:uid(),name:f.file.replace(/\.[^.]+$/,''),lang,tags:[kitName,...tags],note:'Из кита «'+kitName+'»',src:up.src,assetId:up.assetId||'',type:up.type,size:up.size,w:meta.w||0,h:meta.h||0,dur:meta.dur||0,poster:meta.poster||'',file:f.file,author:ME.id,authorName:ME.name,created:Date.now()});ok++;continue}
@@ -902,7 +930,7 @@ function renderVideos(v){
  const list=vids.filter(x=>(VID.lang==='all'||x.lang===VID.lang||x.lang==='all')&&(VID.or==='all'||vOr(x)===VID.or)&&(!q||(x.name+' '+(x.tags||[]).join(' ')).toLowerCase().includes(q))).sort((a,b)=>(b.created||0)-(a.created||0));
  v.innerHTML=`<div class="page"><div class="ph"><div><h1>Видеотека</h1><p>Готовые ролики после мастеринга: ${vids.length} шт. Наведите на карточку для превью.</p></div>${can.edit()?'<button class="btn pri" id="upV">Загрузить видео</button>':''}</div>
  <div class="filters"><input id="vq" placeholder="Поиск по названию и тегам" value="${esc(VID.q)}">${langSel('vl',VID.lang)}<select id="vo"><option value="all">Любая ориентация</option><option value="v" ${VID.or==='v'?'selected':''}>Вертикальные</option><option value="h" ${VID.or==='h'?'selected':''}>Горизонтальные</option><option value="s" ${VID.or==='s'?'selected':''}>Квадратные</option></select></div>
- ${list.length?`<div class="grid big">${list.map(x=>`<button class="card" data-v="${esc(x.id)}"><div class="th cover" style="aspect-ratio:16/10">${x.poster?`<img src="${esc(safeSrc(x.poster))}" alt="">`:''}<span class="badge">${fmtDur(x.dur)}${x.w?' · '+x.w+'×'+x.h:''}</span></div><div class="meta"><b>${esc(x.name)}</b><small>${LSHORT[x.lang]||'Все языки'}${(x.tags||[]).length?' · '+esc(x.tags.join(', ')):''}</small></div></button>`).join('')}</div>`:`<div class="empty"><b>${vids.length?'Ничего не найдено':'Видеотека пока пуста'}</b>${can.edit()?'Загрузите MP4 или WebM до 20 МБ — для ролика сохранятся длительность, размер и обложка.':'Ролики загружают редакторы и админы.'}</div>`}</div>`;
+ ${list.length?`<div class="grid big">${list.map(x=>`<button class="card" data-v="${esc(x.id)}"><div class="th cover" style="aspect-ratio:16/10">${x.poster?`<img src="${esc(safeSrc(x.poster))}" alt="">`:''}<span class="badge">${fmtDur(x.dur)}${x.w?' · '+x.w+'×'+x.h:''}</span></div><div class="meta"><b>${esc(x.name)}</b><small>${LSHORT[x.lang]||'Все языки'}${(x.tags||[]).length?' · '+esc(x.tags.join(', ')):''}</small></div></button>`).join('')}</div>`:`<div class="empty"><b>${vids.length?'Ничего не найдено':'Видеотека пока пуста'}</b>${can.edit()?'Загрузите MP4, MOV или WebM до 50 МБ — для ролика сохранятся длительность, размер и обложка.':'Ролики загружают редакторы и админы.'}</div>`}</div>`;
  $('#vq').oninput=e=>{VID.q=e.target.value;clearTimeout(VID.t);VID.t=setTimeout(()=>{renderVideos(v);const i=$('#vq');i.focus();i.setSelectionRange(i.value.length,i.value.length)},250)};
  $('#vl').onchange=e=>{VID.lang=e.target.value;renderVideos(v)};$('#vo').onchange=e=>{VID.or=e.target.value;renderVideos(v)};
  const up=$('#upV');if(up)up.onclick=videoUpload;
@@ -915,13 +943,13 @@ function probeVideo(f){return new Promise(res=>{const u=URL.createObjectURL(f),v
  v.onseeked=()=>{try{const k=Math.min(1,480/Math.max(v.videoWidth,v.videoHeight));const c=document.createElement('canvas');c.width=Math.round(v.videoWidth*k)||1;c.height=Math.round(v.videoHeight*k)||1;c.getContext('2d').drawImage(v,0,0,c.width,c.height);fin({w:v.videoWidth,h:v.videoHeight,dur:v.duration,poster:c.toDataURL('image/jpeg',.75)})}catch(e){fin({w:v.videoWidth,h:v.videoHeight,dur:v.duration})}};
  v.onerror=()=>fin({});setTimeout(()=>fin({}),8000);v.src=u})}
 function videoUpload(){
- const b=modal('Загрузить видео',`<form id="vf"><label class="field"><span>Файл MP4 или WebM, до 20 МБ${S.mode==='local'?' (локально можно и MOV)':''}</span><input type="file" id="vF" accept=".mp4,.webm,.mov,video/*" required></label>
+ const b=modal('Загрузить видео',`<form id="vf"><label class="field"><span>Файл MP4, MOV или WebM, до 50 МБ</span><input type="file" id="vF" accept=".mp4,.webm,.mov,video/*" required></label>
  <label class="field"><span>Название</span><input id="vN" maxlength="80" placeholder="По умолчанию — имя файла"></label>
  <div class="g2"><label class="field"><span>Язык</span><select id="vL"><option value="all">Все языки / без текста</option>${LANGS.map(l=>`<option value="${l[0]}">${l[1]}</option>`).join('')}</select></label><label class="field"><span>Теги через запятую</span><input id="vT" placeholder="мастеринг, турнир"></label></div>
  <label class="field"><span>Заметка</span><textarea id="vD" rows="2" placeholder="Для какой кампании, что внутри"></textarea></label>
  <p class="mu" id="vS" style="margin:0"></p><div class="mact"><button type="button" class="btn" data-close>Отмена</button><button class="btn pri" id="vGo">Загрузить</button></div></form>`);
  b.querySelector('#vf').onsubmit=async e=>{e.preventDefault();const f=b.querySelector('#vF').files[0];if(!f)return;const st=b.querySelector('#vS'),go=b.querySelector('#vGo');
-  if(f.size>20*1024*1024){st.textContent='Файл больше 20 МБ — в прототипе это предел. В полной версии на Supabase Storage ограничение снимем.';return}
+  if(f.size>MAXF){st.textContent='Файл больше 50 МБ — это предел бесплатного тарифа Supabase. Сожмите ролик или перейдите на платный тариф.';return}
   go.disabled=true;st.textContent='Читаю параметры ролика…';const meta=await probeVideo(f);st.textContent='Загружаю…';
   try{const up=await upload(f);await put('videos',{id:uid(),name:b.querySelector('#vN').value.trim()||f.name.replace(/\.[^.]+$/,''),lang:b.querySelector('#vL').value,tags:b.querySelector('#vT').value.split(',').map(s=>s.trim()).filter(Boolean),note:b.querySelector('#vD').value.trim(),src:up.src,assetId:up.assetId||'',type:up.type,size:up.size,w:meta.w||0,h:meta.h||0,dur:meta.dur||0,poster:meta.poster||'',file:f.name,author:ME.id,authorName:ME.name,created:Date.now()});closeModal();toast('Видео добавлено в видеотеку')}
   catch(x){go.disabled=false;st.textContent='Не удалось: '+(x.message||x.code||'ошибка')}};
@@ -974,7 +1002,7 @@ function renderBrand(v){
   if(a==='edit')brandEdit(b);
   if(a==='del'&&await confirmBox(`Удалить версию «${b.name}»? Элементы, привязанные к ней, останутся в библиотеке.`))await del('brands',b.id);
   if(a==='rmf'){const files=[...(b.files||[])];const[f]=files.splice(+x.dataset.i,1);await put('brands',{...b,files});f&&dropAsset(f.assetId)}
-  if(a==='file'){const inp=document.createElement('input');inp.type='file';inp.accept='.pdf,.png,.jpg,.jpeg,.svg,.webp,.ttf,.otf,.woff,.woff2';inp.onchange=async()=>{const f=inp.files[0];if(!f)return;if(f.size>20*1024*1024)return toast('Файл больше 20 МБ','err');try{toast('Загружаю '+f.name+'…');const up=await upload(f);await put('brands',{...b,files:[...(b.files||[]),{name:f.name,src:up.src,assetId:up.assetId||'',size:up.size}]});toast('Файл прикреплён')}catch(e){toast(e.message||'Не удалось загрузить','err')}};inp.click()}
+  if(a==='file'){const inp=document.createElement('input');inp.type='file';inp.accept='.pdf,.png,.jpg,.jpeg,.svg,.webp,.ttf,.otf,.woff,.woff2';inp.onchange=async()=>{const f=inp.files[0];if(!f)return;if(f.size>MAXF)return toast('Файл больше 50 МБ','err');try{toast('Загружаю '+f.name+'…');const up=await upload(f);await put('brands',{...b,files:[...(b.files||[]),{name:f.name,src:up.src,assetId:up.assetId||'',size:up.size}]});toast('Файл прикреплён')}catch(e){toast(e.message||'Не удалось загрузить','err')}};inp.click()}
  });
 }
 function lum(hex){const n=parseInt(String(hex).replace('#','').slice(0,6),16)||0;return(.299*(n>>16&255)+.587*(n>>8&255)+.114*(n&255))/255}
@@ -1017,20 +1045,29 @@ function renderTeam(v){
 }
 
 /* ---------- старт ---------- */
+function renderSetup(msg){
+ $('#root').innerHTML=`<div class="boot"><div style="max-width:520px;padding:24px"><h1>Подключите Supabase</h1><p class="mu">${esc(msg)}</p><ol style="color:var(--t2);line-height:1.7"><li>Откройте файл <b>config.js</b> рядом с index.html.</li><li>Вставьте Project URL и anon-ключ из Supabase → Project Settings → API.</li><li>Сохраните и обновите страницу.</li></ol></div></div>`;
+}
+let firstAuth=true;
+async function onSession(){
+ S.ready=false;COLS.forEach(c=>C[c]=new Map());ME=null;
+ if(!ME_ID){if(CH){sb.removeChannel(CH);CH=null}S.ready=true;CUR=null;renderAuth();return}
+ $('#root').innerHTML='<div class="boot">Загружаю студию…</div>';
+ try{await loadAll()}catch(e){try{await loadCol('users')}catch(x){}toast('Не удалось загрузить данные: '+humanErr(e),'err')}
+ subscribe();S.ready=true;
+ if(!me()){const n='Этот аккаунт удалён из студии. Обратитесь к владельцу.';await logout();renderAuth(n);return}
+ all('brands').forEach(b=>(b.fonts||[]).forEach(f=>ensureFont(f.family)));
+ route();
+}
 async function init(){
- let db=null;
- if(window.claude&&typeof claude.use==='function'){try{db=await claude.use('db')}catch(e){}}
- if(db){
-  S.mode='remote';S.db=db;claude.use('assets').then(a=>{S.assets=a}).catch(()=>{});claude.use('downloads').then(d=>{S.dl=d}).catch(()=>{});
-  $('#root').innerHTML='<div class="boot">Загружаю общую базу команды…</div>';
-  await new Promise(res=>{const got=new Set();const t=setTimeout(()=>{S.warn='slow';res()},10000);
-   COLS.forEach(col=>db.collection(col).onSnapshot(sn=>{const m=new Map();sn.docs.forEach(d=>{const x=d.data();if(x)m.set(d.id,{...x,id:d.id})});C[col]=m;if(!sn.metadata.fromCache)got.add(col);if(got.size===COLS.length){clearTimeout(t);res()}schedule()},err=>{toast('Связь с базой потеряна: '+(err&&err.code||''),'err');clearTimeout(t);res()}))});
-  if(S.warn)toast('База отвечает медленно — данные могут подгружаться');
- }else{
-  S.mode='local';await IDB.open();(await IDB.loadAll()).forEach(r=>{if(C[r.col]&&r.data)C[r.col].set(r.data.id,r.data)});
-  if(window.claude&&typeof claude.use==='function')claude.use('downloads').then(d=>{S.dl=d}).catch(()=>{});
- }
- S.ready=true;all('brands').forEach(b=>(b.fonts||[]).forEach(f=>ensureFont(f.family)));route();
+ if(!window.supabase||!window.supabase.createClient){renderSetup('Не загрузилась библиотека Supabase — проверьте интернет.');return}
+ if(!CFG.url||!CFG.anonKey){renderSetup('В config.js не заполнены url и anonKey.');return}
+ sb=window.supabase.createClient(CFG.url,CFG.anonKey);
+ sb.auth.onAuthStateChange((ev,session)=>{
+  if(ev==='PASSWORD_RECOVERY')setTimeout(recoveryModal,300);
+  const id=session&&session.user?session.user.id:null;
+  if(firstAuth||id!==ME_ID){firstAuth=false;ME_ID=id;setTimeout(onSession,0)}
+ });
  fontsReady().then(()=>{GT.clear();if(CUR==='constructor')edDraw()});
 }
 init();
